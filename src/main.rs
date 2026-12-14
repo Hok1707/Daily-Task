@@ -1,16 +1,11 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
 mod app;
-mod export;
-mod i18n;
-mod khmer;
-mod model;
-mod preferences;
-mod theme;
-mod status_update;
-mod store;
+mod domain;
+mod storage;
+mod tools;
+mod ui;
 mod vault;
-mod views;
 
 fn main() -> eframe::Result {
     eframe::run_native(

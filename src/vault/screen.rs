@@ -1,5 +1,5 @@
 use super::{Credential, Unlocked};
-use crate::{i18n::tr, theme};
+use crate::{ui::i18n::tr, ui::theme};
 use eframe::egui::{self, Ui};
 use std::{
     path::PathBuf,
@@ -7,10 +7,15 @@ use std::{
 };
 use zeroize::{Zeroize, Zeroizing};
 
+#[cfg(not(windows))]
 const IDLE_LIMIT: Duration = Duration::from_secs(120);
 const REVEAL_LIMIT: Duration = Duration::from_secs(15);
 
 pub struct VaultScreen {
+    #[cfg(windows)]
+    clipboard: Option<(std::num::NonZeroU32, Instant)>,
+    #[cfg(windows)]
+    pub idle_minutes: u8,
     path: PathBuf,
     session: Option<Unlocked>,
     master: Zeroizing<String>,
@@ -32,11 +37,38 @@ impl VaultScreen {
             draft: None,
             revealed: None,
             delete: None,
+            #[cfg(windows)]
+            clipboard: None,
+            #[cfg(windows)]
+            idle_minutes: 2,
             last_input: Instant::now(),
             notice: String::new(),
         }
     }
 
+    #[cfg(windows)]
+    pub fn expire_clipboard(&mut self, ctx: &egui::Context) {
+        let Some((seq, deadline)) = self.clipboard else {
+            return;
+        };
+        if Instant::now() < deadline {
+            ctx.request_repaint_after(deadline.saturating_duration_since(Instant::now()));
+            return;
+        }
+        if self.clear_owned_clipboard(seq) {
+            self.clipboard = None;
+        } else {
+            ctx.request_repaint_after(Duration::from_secs(1));
+        }
+    }
+    #[cfg(windows)]
+    fn clear_owned_clipboard(&self, seq: std::num::NonZeroU32) -> bool {
+        let Ok(_guard) = clipboard_win::Clipboard::new_attempts(3) else {
+            return false;
+        };
+        // Holding the clipboard lock prevents deleting a replacement between check and clear.
+        clipboard_win::raw::seq_num() != Some(seq) || clipboard_win::raw::empty().is_ok()
+    }
     pub fn lock(&mut self) {
         self.master.zeroize();
         self.confirmation.zeroize();
@@ -48,9 +80,13 @@ impl VaultScreen {
     }
 
     pub fn show(&mut self, ui: &mut Ui) {
+        #[cfg(windows)]
+        let idle = Duration::from_secs(60 * u64::from(self.idle_minutes.clamp(1, 30)));
+        #[cfg(not(windows))]
+        let idle = IDLE_LIMIT;
         let (focused, input) =
             ui.input(|state| (state.viewport().focused, !state.events.is_empty()));
-        if focused == Some(false) || self.last_input.elapsed() >= IDLE_LIMIT {
+        if focused == Some(false) || self.last_input.elapsed() >= idle {
             self.lock();
             self.last_input = Instant::now();
         }
@@ -58,7 +94,7 @@ impl VaultScreen {
             self.last_input = Instant::now();
         }
         ui.ctx()
-            .request_repaint_after(IDLE_LIMIT.saturating_sub(self.last_input.elapsed()));
+            .request_repaint_after(idle.saturating_sub(self.last_input.elapsed()));
 
         if let Some((_, expires)) = self.revealed {
             let remaining = expires.saturating_duration_since(Instant::now());
@@ -171,6 +207,19 @@ impl VaultScreen {
                     text_field(&mut columns[0], "Environment", &mut entry.environment);
                     text_field(&mut columns[1], "Username", &mut entry.username);
                     password_field(&mut columns[2], "Password", &mut entry.password);
+                    #[cfg(windows)]
+                    if columns[2]
+                        .button(tr(&columns[2], "Generate password"))
+                        .clicked()
+                    {
+                        match super::generated_password() {
+                            Ok(value) => {
+                                entry.password.zeroize();
+                                entry.password = value
+                            }
+                            Err(e) => self.notice = e.to_string(),
+                        }
+                    }
                 });
                 ui.horizontal_wrapped(|ui| {
                     if theme::primary(ui, tr(ui, "Save Credential")).clicked() {
@@ -318,6 +367,26 @@ impl VaultScreen {
                             .on_hover_text(tr(ui, "Copy password to the system clipboard"))
                             .clicked()
                         {
+                            #[cfg(windows)]
+                            {
+                                let copied =
+                                    clipboard_win::Clipboard::new_attempts(5).and_then(|_guard| {
+                                        clipboard_win::raw::set_string(&entry.password)?;
+                                        Ok(clipboard_win::raw::seq_num())
+                                    });
+                                match copied {
+                                    Ok(Some(seq)) => {
+                                        self.clipboard =
+                                            Some((seq, Instant::now() + Duration::from_secs(30)));
+                                        ui.ctx().request_repaint_after(Duration::from_secs(30));
+                                    }
+                                    _ => {
+                                        self.notice = "Could not copy password securely.".into();
+                                        return;
+                                    }
+                                }
+                            }
+                            #[cfg(not(windows))]
                             ui.ctx().copy_text(entry.password.clone());
                             self.notice = "Password copied to the system clipboard.".into();
                         }
@@ -352,7 +421,7 @@ fn vault_icon(ui: &mut Ui) {
     let (rect, _) = ui.allocate_exact_size(egui::Vec2::splat(44.0), egui::Sense::hover());
     let center = rect.center();
     let accent = ui.visuals().hyperlink_color;
-    let pen = egui::Stroke::new(2.0, accent);
+    let pen = egui::Stroke::new(2.0_f32, accent);
     let painter = ui.painter();
     painter.circle_filled(center, 22.0, ui.visuals().selection.bg_fill);
     for (offset, size, radius) in [(-5.0, [12.0, 12.0], 6), (4.0, [19.0, 14.0], 3)] {
@@ -384,4 +453,13 @@ fn text_field(ui: &mut Ui, label: &str, value: &mut String) {
     let caption = ui.label(tr(ui, label));
     ui.add(egui::TextEdit::singleline(value).desired_width(f32::INFINITY))
         .labelled_by(caption.id);
+}
+
+#[cfg(windows)]
+impl Drop for VaultScreen {
+    fn drop(&mut self) {
+        if let Some((seq, _)) = self.clipboard {
+            self.clear_owned_clipboard(seq);
+        }
+    }
 }

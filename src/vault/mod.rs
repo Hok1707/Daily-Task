@@ -1,9 +1,8 @@
 mod screen;
 
 pub use screen::VaultScreen;
-pub const FILE_NAME: &str = "credentials.vault";
 
-use crate::store::{Result, write_atomic};
+use crate::storage::store::{Result, write_atomic};
 use argon2::{Algorithm, Argon2, Params, Version};
 use chacha20poly1305::{
     KeyInit, XChaCha20Poly1305, XNonce,
@@ -136,6 +135,16 @@ impl Unlocked {
     }
 }
 
+#[cfg(any(windows, test))]
+fn generated_password() -> Result<String> {
+    const SYMBOLS: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+    let bytes = Zeroizing::new(random::<24>()?);
+    Ok(bytes
+        .iter()
+        .map(|byte| SYMBOLS[usize::from(byte & 63)] as char)
+        .collect())
+}
+
 fn random<const N: usize>() -> Result<[u8; N]> {
     let mut bytes = [0; N];
     getrandom::fill(&mut bytes).map_err(|_| "Secure random generation is unavailable.")?;
@@ -146,6 +155,17 @@ fn random<const N: usize>() -> Result<[u8; N]> {
 mod tests {
     use super::*;
     use std::fs;
+
+    #[test]
+    fn generated_password_uses_requested_entropy() {
+        let value = generated_password().unwrap();
+        assert_eq!(value.len(), 24);
+        assert!(
+            value
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+        );
+    }
 
     #[test]
     fn vault_round_trip_wrong_password_and_tampering() {
